@@ -1,100 +1,72 @@
-import pika
 import json
 import ssl
+from typing import Any, Dict, Union
+
+import pika
+
+from app.config import settings
+from app.utils.logger import logger
 
 
 class RabbitMQClient:
-    def __init__(self):
-        # Твоя унікальна адреса CloudAMQP
-        self.cloudamqp_url = "amqps://qwotcuzm:4osN3d-kj-_OG4EWgUj6pCpcy4q6JZ7q@cow.rmq2.cloudamqp.com/qwotcuzm"
-        self.queue_name = 'currency_tasks'  # Назва черги (якщо у воркері вона інша — зміни тут)
-        self.connection = None
-        self.channel = None
-        self._connect()
+    """Клієнт для захищеної передачі завдань у чергу RabbitMQ за протоколом AMQPS."""
 
+    def __init__(self) -> None:
+        self.cloudamqp_url: str = settings.CLOUDAMQP_URL
+        self.queue_name: str = settings.RABBITMQ_QUEUE
+        self.connection: pika.BlockingConnection | None = None
+        self.channel: pika.adapters.blocking_connection.BlockingChannel | None = None
 
+        if not self.cloudamqp_url:
+            logger.warning("CLOUDAMQP_URL не задано у .env — клієнт RabbitMQ не ініціалізовано.")
+        else:
+            self._connect()
 
-    def _connect(self):
+    def _connect(self) -> None:
         try:
-            # Створюємо контекст, який ігнорує перевірку сертифіката
             context = ssl.create_default_context()
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-
             params = pika.URLParameters(self.cloudamqp_url)
-            params.ssl_options = pika.SSLOptions(context)  # Передаємо контекст
+            params.ssl_options = pika.SSLOptions(context)
+            params.heartbeat = 60
+            params.blocked_connection_timeout = 30
 
             self.connection = pika.BlockingConnection(params)
             self.channel = self.connection.channel()
-            # ... решта коду
-        except Exception as e:
-            print(f"Помилка підключення: {e}")
+            self.channel.queue_declare(queue=self.queue_name, durable=True)
+            logger.info("Підключення до RabbitMQ встановлено (черга: %s)", self.queue_name)
+        except Exception as exc:
+            self.connection = None
+            self.channel = None
+            logger.error("Помилка підключення до RabbitMQ: %s", exc)
 
-    def send_task(self, task_data):
-        """
-        Відправляє завдання в чергу.
-        task_data має бути словником (dict) або текстом.
-        """
-        # Якщо з'єднання розірвалося — пробуємо підключитися знову
-        if not self.channel or self.connection.is_closed:
-            print("З'єднання втрачено. Спроба перепідключення...")
+    def send_task(self, task_data: Union[Dict[str, Any], str]) -> bool:
+        """Серіалізує завдання у JSON та одноразово публікує його в персистентну чергу."""
+        if not self.channel or not self.connection or self.connection.is_closed:
+            logger.info("З'єднання з RabbitMQ втрачено. Спроба перепідключення...")
             self._connect()
 
-        try:
-            import json
-
-            # Якщо передали словник, перетворюємо його на JSON-рядок
-            if isinstance(task_data, dict):
-                body = json.dumps(task_data)
-            else:
-                body = str(task_data)
-
-            # Відправка самого повідомлення у чергу
-            self.channel.basic_publish(
-                exchange='',
-                routing_key=self.queue_name,
-                body=body
-            )
-            print(f"Завдання успішно відправлено у фонову чергу: {body}")
-
-        except Exception as e:
-            print(f"Критична помилка під час відправки: {e}")
-
-        if self.channel:
-            try:
-                # Перетворюємо дані у JSON, якщо це словник
-                if isinstance(task_data, dict):
-                    message = json.dumps(task_data)
-                else:
-                    message = str(task_data)
-
-                self.channel.basic_publish(
-                    exchange='',
-                    routing_key=self.queue_name,
-                    body=message,
-                    properties=pika.BasicProperties(
-                        delivery_mode=2,  # Робить повідомлення персистентним
-                    )
-                )
-                print(f"Завдання успішно відправлено в чергу: {message}")
-                return True
-            except Exception as e:
-                print(f"Помилка відправки повідомлення: {e}")
-                return False
-        else:
-            print("Не вдалося відправити повідомлення: немає підключення до RabbitMQ.")
+        if not self.channel:
+            logger.error("Не вдалося відправити завдання: брокер недоступний.")
             return False
 
-    def close(self):
-        """Безпечно закриває з'єднання"""
+        try:
+            body = json.dumps(task_data, ensure_ascii=False) if isinstance(task_data, dict) else str(task_data)
+            self.channel.basic_publish(
+                exchange="",
+                routing_key=self.queue_name,
+                body=body.encode("utf-8"),
+                properties=pika.BasicProperties(
+                    delivery_mode=2,
+                    content_type="application/json",
+                ),
+            )
+            logger.info("Завдання відправлено в чергу '%s': %s", self.queue_name, body)
+            return True
+        except Exception as exc:
+            logger.error("Помилка під час відправки повідомлення: %s", exc)
+            return False
+
+    def close(self) -> None:
         if self.connection and not self.connection.is_closed:
             self.connection.close()
-            print("З'єднання з RabbitMQ закрито.")
-
-
-# Для тестування файлу локально
-if __name__ == "__main__":
-    client = RabbitMQClient()
-    # Тестове повідомлення
-    client.send_task({"action": "update_currencies", "source": "test_script"})
-    client.close()
+            logger.info("З'єднання з RabbitMQ закрито.")

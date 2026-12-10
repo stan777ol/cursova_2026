@@ -1,82 +1,69 @@
-import pika
+import asyncio
 import json
-import logging
+import os
 import ssl
 import sys
-import os
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(current_dir)
-sys.path.append(parent_dir)
+import pika
 
-# Імпортуємо реальні функції з вашого пайплайну
-try:
-    from app.api.api_client import smart_sync, collect_all_macro_data
-except ImportError:
-    print("Увага: api_client.py не знайдено! Переконайся, що файли в одній папці.")
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
-
-# Твоя адреса хмарного RabbitMQ
-CLOUDAMQP_URL = "amqps://qwotcuzm:4osN3d-kj-_OG4EWgUj6pCpcy4q6JZ7q@cow.rmq2.cloudamqp.com/qwotcuzm"
-QUEUE_NAME = 'currency_tasks'
+from app.api.currency_api import smart_sync
+from app.api.macro_api import collect_all_macro_data
+from app.config import settings
+from app.db.database import init_db, init_macro_db
+from app.utils.logger import logger
 
 
-def process_task(ch, method, properties, body):
-    """Реальна бізнес-логіка воркера"""
+def process_task(ch, method, properties, body: bytes) -> None:
+    """Обробляє вхідне завдання з черги та оновлює дані в SQLite."""
     try:
-        # 1. Розшифровуємо повідомлення від інтерфейсу
-        payload = body.decode('utf-8')
+        payload = body.decode("utf-8")
         try:
             data = json.loads(payload)
             pair = data.get("pair", "USD/UAH")
         except json.JSONDecodeError:
-            pair = payload  # Якщо передали просто рядок
+            pair = payload
 
-        # Беремо базову валюту (з "USD/UAH" -> "USD")
-        base_currency = pair.split('/')[0] if '/' in pair else pair
+        base_currency = pair.split("/")[0].strip().upper() if "/" in pair else pair.strip().upper()
+        logger.info("Отримано завдання на оновлення: %s", base_currency)
 
-        logger.info(f"📥 Отримано завдання на оновлення: {base_currency}")
-
-        # 2. ВИКЛИК РЕАЛЬНОГО DATA PIPELINE (замість імітації)
         smart_sync(base_currency)
-        collect_all_macro_data()
+        asyncio.run(collect_all_macro_data())
 
-        logger.info(f"✅ Дані для {base_currency} успішно оновлено в базі!")
-
-        # 3. Підтверджуємо RabbitMQ, що завдання виконано
+        logger.info("Дані для %s та макроіндикатори успішно оновлено!", base_currency)
         ch.basic_ack(delivery_tag=method.delivery_tag)
-
-    except Exception as e:
-        logger.error(f"❌ Критична помилка під час оновлення: {e}")
-        # requeue=False відправить завдання у мертву чергу (DLQ), якщо вона налаштована
+    except Exception as exc:
+        logger.error("Критична помилка під час обробки завдання: %s", exc, exc_info=True)
         ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 
 
-def start_worker():
-    # Налаштовуємо ігнорування SSL для Mac (як ми робили в клієнті)
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+def start_worker() -> None:
+    if not settings.CLOUDAMQP_URL:
+        logger.critical("CLOUDAMQP_URL не задано у .env. Зупинка воркера.")
+        return
 
-    params = pika.URLParameters(CLOUDAMQP_URL)
+    init_db()
+    init_macro_db()
+
+    context = ssl.create_default_context()
+    params = pika.URLParameters(settings.CLOUDAMQP_URL)
     params.ssl_options = pika.SSLOptions(context)
+    params.heartbeat = 60
 
     try:
         connection = pika.BlockingConnection(params)
         channel = connection.channel()
-        channel.queue_declare(queue=QUEUE_NAME)
-
-        # КРИТИЧНА ВИМОГА ТЗ: Безпека потоків SQLite
+        channel.queue_declare(queue=settings.RABBITMQ_QUEUE, durable=True)
         channel.basic_qos(prefetch_count=1)
+        channel.basic_consume(queue=settings.RABBITMQ_QUEUE, on_message_callback=process_task)
 
-        channel.basic_consume(queue=QUEUE_NAME, on_message_callback=process_task)
-
-        logger.info("🚀 Воркер успішно запущено. Очікування завдань...")
+        logger.info("Воркер запущено. Очікування завдань у черзі '%s'...", settings.RABBITMQ_QUEUE)
         channel.start_consuming()
-    except Exception as e:
-        logger.error(f"Помилка запуску воркера: {e}")
+    except Exception as exc:
+        logger.error("Помилка запуску воркера: %s", exc)
 
 
 if __name__ == "__main__":

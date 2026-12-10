@@ -1,42 +1,32 @@
 import asyncio
-import logging
+from typing import Sequence
 
+from app.api.currency_api import smart_sync
+from app.api.macro_api import collect_all_macro_data
+from app.config import settings
 from app.db.database import init_db, init_macro_db
-from currency_api import smart_sync
-from macro_api import collect_all_macro_data
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-)
-logger = logging.getLogger(__name__)
+from app.utils.logger import logger
 
 
-def update_all_data():
-    """Функція, яка по черзі запускає оновлення всього."""
-    print("-" * 50)
-    print("ПОЧАТОК ОНОВЛЕННЯ ДАНИХ")
-    print("-" * 50)
+def update_all_data(currencies: Sequence[str] = settings.SUPPORTED_CURRENCIES) -> None:
+    """Послідовно оновлює курси валют та асинхронно збирає макроекономічні показники."""
+    logger.info("Початок синхронізації фінансових та макроекономічних даних")
 
     init_db()
     init_macro_db()
 
-    # 1. Запускаємо функції з файлу currency_api.py
-    smart_sync("USD")
-    smart_sync("EUR")
-    smart_sync("PLN")
-    smart_sync("CZK")
-    smart_sync("GBP")
+    for code in currencies:
+        try:
+            smart_sync(code)
+        except Exception as exc:
+            logger.error("Помилка синхронізації валюти %s: %s", code, exc)
 
-    print("*" * 50)
+    try:
+        asyncio.run(collect_all_macro_data())
+    except Exception as exc:
+        logger.error("Помилка під час збору макроданих: %s", exc)
 
-    # 2. Запускаємо функції з файлу macro_api.py
-    asyncio.run(collect_all_macro_data())
-
-    print("-" * 50)
-    print("ОНОВЛЕННЯ ДАНИХ ЗАВЕРШЕНО")
-    print("-" * 50)
+    logger.info("Оновлення даних завершено")
 
 
 if __name__ == "__main__":
