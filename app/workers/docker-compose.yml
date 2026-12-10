@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672" # Адмінка RabbitMQ
+
+  currency_worker:
+    build: ../../background_worker
+    environment:
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - CONCURRENCY_LIMIT=3
+    depends_on:
+      - rabbitmq
+    restart: always # DoD: відновлення при падінні

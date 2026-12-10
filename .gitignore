@@ -1,0 +1,46 @@
+# Віртуальне оточення (твоя папка venv)
+venv/
+.venv/
+ENV/
+env/
+
+# Налаштування PyCharm / VS Code
+.idea/
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Тимчасові папки збірки PyInstaller та Python
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Файли операційної системи Mac (щоб не летіли приховані файли)
+.DS_Store
+# Background Worker
+background_worker/.venv/
+background_worker/__pycache__/
+
+*.sqlite
+*.db
+
+.env
+.venv/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
+
+.env
+.venv/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
